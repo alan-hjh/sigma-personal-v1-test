@@ -29,9 +29,8 @@ mod tests {
         get_dir_entry, is_blacklisted_windows_system_path, resolve_windows_directory_shortcut,
         windows_system_drive_root,
     };
-    use crate::utils::normalize_path;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use tempfile::tempdir;
 
@@ -47,6 +46,40 @@ mod tests {
             .expect("shortcut creation command should run");
 
         assert!(command_status.success());
+    }
+
+    fn canonical_directory_path(path: &Path) -> PathBuf {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|error| {
+            panic!(
+                "failed to canonicalize directory {}: {error}",
+                path.display()
+            )
+        });
+        assert!(
+            canonical.is_dir(),
+            "canonical target is not a directory: {}",
+            canonical.display()
+        );
+        canonical
+    }
+
+    fn assert_directory_shortcut_target(shortcut_path: &Path, target_directory: &Path) -> PathBuf {
+        let resolved_path =
+            resolve_windows_directory_shortcut(shortcut_path.to_string_lossy().into_owned())
+                .expect("shortcut resolution should succeed")
+                .expect("directory shortcut should resolve to a target");
+
+        // Windows can return a long path even if the fixture was created below
+        // an 8.3 short-name alias (for example RUNNER~1). Compare existing,
+        // filesystem-resolved directory paths, not their lexical spellings.
+        let actual = canonical_directory_path(Path::new(&resolved_path));
+        let expected = canonical_directory_path(target_directory);
+        assert_eq!(
+            actual, expected,
+            "shortcut resolved to a different directory: {}",
+            resolved_path
+        );
+        actual
     }
 
     #[test]
@@ -139,14 +172,29 @@ mod tests {
         fs::create_dir(&target_directory).expect("target directory should be created");
         create_windows_shortcut(&shortcut_path, &target_directory);
 
-        let resolved_path =
-            resolve_windows_directory_shortcut(shortcut_path.to_string_lossy().into_owned())
-                .expect("shortcut resolution should succeed");
+        let _ = assert_directory_shortcut_target(&shortcut_path, &target_directory);
+    }
 
-        assert_eq!(
-            resolved_path,
-            Some(normalize_path(target_directory.to_string_lossy().as_ref()))
-        );
+    #[test]
+    fn directory_shortcuts_resolve_to_intended_same_named_directory_not_neighbor() {
+        let temp_directory = tempdir().expect("temp dir should be created");
+        let target_directory = temp_directory
+            .path()
+            .join("intended")
+            .join("target-directory");
+        let other_directory = temp_directory.path().join("other").join("target-directory");
+        fs::create_dir_all(&target_directory).expect("intended directory should be created");
+        fs::create_dir_all(&other_directory).expect("other directory should be created");
+        // The shortcut sits beside an existing directory with the same basename.
+        // Matching only the name (or guessing a local sibling) must not pass.
+        let shortcut_path = temp_directory
+            .path()
+            .join("other")
+            .join("target-directory.lnk");
+        create_windows_shortcut(&shortcut_path, &target_directory);
+
+        let actual = assert_directory_shortcut_target(&shortcut_path, &target_directory);
+        assert_ne!(actual, canonical_directory_path(&other_directory));
     }
 
     #[test]
