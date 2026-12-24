@@ -1,0 +1,995 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// License: GNU GPLv3 or later. See the license file in the project root for more information.
+// Copyright © 2021 - present Aleksey Hoffman. All rights reserved.
+
+import {
+  ref,
+  computed,
+  watch,
+  nextTick,
+  onUnmounted,
+} from 'vue';
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { homeDir } from '@tauri-apps/api/path';
+import { openPathDefault } from '@/utils/open-path-default';
+import type { DirEntry, DirContents, ReadDirOptions } from '@/types/dir-entry';
+import type { Tab } from '@/types/workspaces';
+import { useWorkspacesStore } from '@/stores/storage/workspaces';
+import { useUserStatsStore } from '@/stores/storage/user-stats';
+import { useUserSettingsStore } from '@/stores/storage/user-settings';
+import { useUserPathsStore } from '@/stores/storage/user-paths';
+import { useNavigatorIconsStore } from '@/stores/runtime/navigator-icons';
+import { useLinkMetadataStore } from '@/stores/runtime/link-metadata';
+import { useItemCountsStore } from '@/stores/runtime/item-counts';
+import { usePlatformStore } from '@/stores/runtime/platform';
+import {
+  arePathsEquivalent,
+  createMovedPathResolver,
+  remapDirEntry,
+  replacePathPrefix,
+} from '@/utils/file-operation-paths';
+import normalizePath, { getPathDisplayName } from '@/utils/normalize-path';
+import { resolveNavigableItemTarget } from '@/utils/resolve-navigable-item-target';
+import {
+  buildVirtualDirectoryFromDrives,
+  getNavigableParentPath,
+  isVirtualDirectoryPath,
+  isVirtualLocationPath,
+  resolveDirectoryContents,
+  getLocationsEntriesDisplaySignature,
+} from '@/utils/virtual-locations';
+import { sharedDrives } from '@/modules/home/composables/use-drives';
+import { getFileBrowserSortReadDirOptions } from '@/modules/navigator/components/file-browser/utils/file-browser-sort-columns';
+import { resolveNavigatorFolderSettings } from '@/modules/navigator/utils/resolve-navigator-folder-settings';
+import { resolvePaneSortSettings } from '../utils/pane-sort-state';
+import {
+  createDefaultDirectoryResolveInput,
+  resolveDefaultDirectory,
+} from '@/utils/resolve-default-directory';
+import {
+  DIR_CHANGE_EVENT,
+  DIR_WATCHER_DEBOUNCE_MS,
+  type DirChangePayload,
+} from '@/modules/navigator/constants/dir-watcher';
+
+const DIRECTORY_DWELL_TIME_MS = 3000;
+const paneHistory = new WeakMap<Tab, {
+  paths: string[];
+  index: number;
+}>();
+
+function dirWatcherDiagEnabled(): boolean {
+  return import.meta.env.DEV && localStorage.getItem('SFM_DIR_WATCHER_DIAG') === '1';
+}
+
+function logDirWatcherDiag(message: string, details?: Record<string, unknown>) {
+  if (!dirWatcherDiagEnabled()) {
+    return;
+  }
+
+  if (details) {
+    console.debug(`[dir-watcher-diag] ${message}`, details);
+    return;
+  }
+
+  console.debug(`[dir-watcher-diag] ${message}`);
+}
+
+function buildDirContentsFromEntries(path: string, entries: DirEntry[]): DirContents {
+  let dirCount = 0;
+  let fileCount = 0;
+
+  for (const entry of entries) {
+    if (entry.is_dir) {
+      dirCount += 1;
+    }
+    else if (entry.is_file) {
+      fileCount += 1;
+    }
+  }
+
+  return {
+    path,
+    entries,
+    total_count: dirCount + fileCount,
+    dir_count: dirCount,
+    file_count: fileCount,
+    opened_directory_times: {
+      modified_time: 0,
+      accessed_time: 0,
+      created_time: 0,
+    },
+  };
+}
+
+export function useFileBrowserNavigation(
+  tab: () => Tab | undefined,
+  onNavigationComplete?: (dirEntry: DirEntry | null) => void,
+  onSelectionClear?: () => void,
+) {
+  const workspacesStore = useWorkspacesStore();
+  const userStatsStore = useUserStatsStore();
+  const userSettingsStore = useUserSettingsStore();
+  const userPathsStore = useUserPathsStore();
+  const navigatorIconsStore = useNavigatorIconsStore();
+  const linkMetadataStore = useLinkMetadataStore();
+  const itemCountsStore = useItemCountsStore();
+  const platformStore = usePlatformStore();
+  let preserveSelectionForPath: string | null = null;
+  let consumedChildRenameToken: string | null = null;
+
+  function getParentOfPath(path: string): string | null {
+    return getNavigableParentPath(path, platformStore.currentPlatform);
+  }
+
+  async function loadDirectoryContents(path: string, options?: ReadDirOptions): Promise<DirContents> {
+    return resolveDirectoryContents(path, options ?? createReadDirOptions(), 15000);
+  }
+
+  async function directoryPathExists(path: string): Promise<boolean> {
+    if (isVirtualDirectoryPath(path)) {
+      return true;
+    }
+
+    try {
+      await invoke<DirContents>('read_dir_with_timeout', {
+        path,
+        timeoutMs: 15000,
+        options: readDirExistenceOptions,
+      });
+      return true;
+    }
+    catch {
+      return false;
+    }
+  }
+
+  const currentPath = ref('');
+  const dirContents = ref<DirContents | null>(null);
+  const isLoading = ref(false);
+  const isRefreshing = ref(false);
+  const error = ref<string | null>(null);
+  const initialTab = tab();
+  const savedHistory = initialTab ? paneHistory.get(initialTab) : undefined;
+  const history = ref<string[]>(savedHistory?.paths.slice() ?? []);
+  const historyIndex = ref(savedHistory?.index ?? -1);
+  watch([history, historyIndex], () => {
+    const currentTab = tab();
+    if (currentTab) paneHistory.set(currentTab, {
+      paths: history.value.slice(),
+      index: historyIndex.value,
+    });
+  }, {
+    deep: true,
+    flush: 'sync',
+  });
+  const pathInput = ref('');
+  let pendingDirectoryRecordTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingDirectoryPath: string | null = null;
+
+  let watchedPath: string | null = null;
+  let dirChangeUnlisten: UnlistenFn | null = null;
+  let watcherRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let watcherValidationTimer: ReturnType<typeof setTimeout> | null = null;
+  let iconPrefetchTimer: ReturnType<typeof setTimeout> | null = null;
+  let watcherOperation = Promise.resolve();
+  let readGeneration = 0;
+  let silentRefreshGeneration = 0;
+  let isDisposed = false;
+
+  const readDirExistenceOptions: ReadDirOptions = {
+    includeShortcutTargets: false,
+    includeHardLinkCounts: false,
+    includeItemCounts: false,
+  };
+
+  function createReadDirOptions(path = currentPath.value): ReadDirOptions {
+    const appliedFolderSettings = resolvePaneSortSettings(
+      tab(), path, resolveNavigatorFolderSettings(userSettingsStore.userSettings.navigator, path),
+    );
+
+    return getFileBrowserSortReadDirOptions(
+      appliedFolderSettings,
+      appliedFolderSettings.layout,
+    );
+  }
+
+  function getReadDirOptionsSignature(options: ReadDirOptions): string {
+    return [
+      options.includeShortcutTargets ? 'shortcuts' : '',
+      options.includeHardLinkCounts ? 'hard-links' : '',
+      options.includeItemCounts ? 'items' : '',
+      options.includeHiddenItemCounts ? 'hidden-item-counts' : '',
+    ].join(':');
+  }
+
+  function shouldRefreshForReadDirOptions(options: ReadDirOptions): boolean {
+    return Boolean(
+      options.includeShortcutTargets
+      || options.includeHardLinkCounts
+      || options.includeItemCounts,
+    );
+  }
+
+  function primeDirectoryMetadataCaches(contents: DirContents, options: ReadDirOptions): void {
+    if (options.includeItemCounts) {
+      itemCountsStore.primeItemCounts(contents.entries, {
+        includeHiddenFiles: options.includeHiddenItemCounts ?? true,
+      });
+    }
+
+    if (options.includeShortcutTargets || options.includeHardLinkCounts) {
+      linkMetadataStore.primeMetadata(contents.entries, options);
+    }
+  }
+
+  function invalidateDirectoryLinkMetadata(contents: DirContents): void {
+    linkMetadataStore.invalidate(contents.entries.map(entry => entry.path));
+  }
+
+  function invalidateDirectoryItemCounts(contents: DirContents): void {
+    itemCountsStore.invalidate(contents.entries.map(entry => entry.path));
+  }
+
+  function cancelPendingDirectoryRecord() {
+    if (pendingDirectoryRecordTimer) {
+      clearTimeout(pendingDirectoryRecordTimer);
+      pendingDirectoryRecordTimer = null;
+      pendingDirectoryPath = null;
+    }
+  }
+
+  function schedulePendingDirectoryRecord(path: string) {
+    cancelPendingDirectoryRecord();
+    pendingDirectoryPath = path;
+    pendingDirectoryRecordTimer = setTimeout(() => {
+      if (pendingDirectoryPath === path) {
+        userStatsStore.recordItemOpen(path, false);
+      }
+
+      pendingDirectoryRecordTimer = null;
+      pendingDirectoryPath = null;
+    }, DIRECTORY_DWELL_TIME_MS);
+  }
+
+  function enqueueWatcherOperation(operation: () => Promise<void>): Promise<void> {
+    const result = watcherOperation.then(operation, operation);
+    watcherOperation = result.catch(() => {});
+    return result;
+  }
+
+  function startWatching(path: string): Promise<void> {
+    const normalizedPath = normalizePath(path);
+
+    return enqueueWatcherOperation(async () => {
+      if (isDisposed || normalizePath(currentPath.value) !== normalizedPath) {
+        return;
+      }
+
+      if (watchedPath === normalizedPath) {
+        logDirWatcherDiag('startWatching skipped already watching', { path: normalizedPath });
+        return;
+      }
+
+      logDirWatcherDiag('startWatching begin', {
+        path: normalizedPath,
+        previousPath: watchedPath,
+      });
+
+      await stopWatchingImmediately();
+
+      if (isDisposed || normalizePath(currentPath.value) !== normalizedPath) {
+        return;
+      }
+
+      try {
+        await invoke('watch_directory', { path: normalizedPath });
+
+        if (isDisposed || normalizePath(currentPath.value) !== normalizedPath) {
+          await invoke('unwatch_directory', { path: normalizedPath });
+          return;
+        }
+
+        watchedPath = normalizedPath;
+
+        logDirWatcherDiag('startWatching complete', { path: normalizedPath });
+
+        if (!dirChangeUnlisten) {
+          const unlisten = await listen<DirChangePayload>(DIR_CHANGE_EVENT, (event) => {
+            if (event.payload.watchedPath === watchedPath) {
+              if (watcherRefreshTimer) {
+                clearTimeout(watcherRefreshTimer);
+              }
+
+              watcherRefreshTimer = setTimeout(() => {
+                if (currentPath.value && watchedPath === currentPath.value) {
+                  silentRefresh();
+                }
+
+                watcherRefreshTimer = null;
+              }, DIR_WATCHER_DEBOUNCE_MS);
+            }
+            else if (currentPath.value) {
+              if (watcherValidationTimer) {
+                clearTimeout(watcherValidationTimer);
+              }
+
+              watcherValidationTimer = setTimeout(() => {
+                validateCurrentPath();
+                watcherValidationTimer = null;
+              }, DIR_WATCHER_DEBOUNCE_MS);
+            }
+          });
+
+          if (isDisposed) {
+            unlisten();
+            return;
+          }
+
+          dirChangeUnlisten = unlisten;
+        }
+      }
+      catch (error) {
+        console.error('[dir-watcher-diag] Failed to start directory watcher:', error);
+      }
+    });
+  }
+
+  async function stopWatchingImmediately(): Promise<void> {
+    if (watcherRefreshTimer) {
+      clearTimeout(watcherRefreshTimer);
+      watcherRefreshTimer = null;
+    }
+
+    if (watcherValidationTimer) {
+      clearTimeout(watcherValidationTimer);
+      watcherValidationTimer = null;
+    }
+
+    if (watchedPath) {
+      const pathToStop = watchedPath;
+      logDirWatcherDiag('stopWatching begin', { path: pathToStop });
+
+      try {
+        await invoke('unwatch_directory', { path: pathToStop });
+        logDirWatcherDiag('stopWatching complete', { path: pathToStop });
+      }
+      catch (error) {
+        console.error('[dir-watcher-diag] Failed to stop directory watcher:', error);
+      }
+
+      watchedPath = null;
+    }
+  }
+
+  function stopWatching(): Promise<void> {
+    return enqueueWatcherOperation(stopWatchingImmediately);
+  }
+
+  watch(sharedDrives, () => {
+    if (!isVirtualDirectoryPath(currentPath.value) || !dirContents.value) {
+      return;
+    }
+
+    const displayedSignature = getLocationsEntriesDisplaySignature(dirContents.value.entries);
+    const liveDirectory = buildVirtualDirectoryFromDrives(currentPath.value, sharedDrives.value);
+
+    if (!liveDirectory) {
+      return;
+    }
+
+    const liveSignature = getLocationsEntriesDisplaySignature(liveDirectory.entries);
+
+    if (displayedSignature === liveSignature) {
+      return;
+    }
+
+    void silentRefresh();
+  }, { deep: true });
+
+  onUnmounted(() => {
+    isDisposed = true;
+    readGeneration += 1;
+    cancelPendingDirectoryRecord();
+    stopWatching();
+
+    if (iconPrefetchTimer) {
+      clearTimeout(iconPrefetchTimer);
+      iconPrefetchTimer = null;
+    }
+
+    if (dirChangeUnlisten) {
+      dirChangeUnlisten();
+      dirChangeUnlisten = null;
+    }
+  });
+
+  const canGoBack = computed(() => historyIndex.value > 0);
+  const canGoForward = computed(() => historyIndex.value < history.value.length - 1);
+
+  function getCachedDirContentsForPath(path: string): DirContents | null {
+    const currentTab = tab();
+
+    if (!currentTab || currentTab.type !== 'directory') {
+      return null;
+    }
+
+    if (normalizePath(currentTab.path) !== path) {
+      return null;
+    }
+
+    if (!Array.isArray(currentTab.dirEntries) || currentTab.dirEntries.length === 0) {
+      return null;
+    }
+
+    return buildDirContentsFromEntries(path, currentTab.dirEntries);
+  }
+
+  function applyDirectoryContents(
+    result: DirContents,
+    readOptions: ReadDirOptions,
+    options: {
+      addToHistory: boolean;
+      invalidateLinkMetadata: boolean;
+      updateTabName: boolean;
+    },
+  ): void {
+    if (options.invalidateLinkMetadata) {
+      invalidateDirectoryLinkMetadata(result);
+      invalidateDirectoryItemCounts(result);
+    }
+
+    primeDirectoryMetadataCaches(result, readOptions);
+    dirContents.value = result;
+    currentPath.value = result.path;
+    pathInput.value = result.path;
+
+    const currentTab = tab();
+
+    if (currentTab) {
+      currentTab.path = result.path;
+      currentTab.dirEntries = result.entries;
+
+      if (options.updateTabName) {
+        currentTab.name = isVirtualLocationPath(result.path)
+          ? result.path
+          : (getPathDisplayName(result.path) || result.path);
+      }
+    }
+
+    if (options.addToHistory) {
+      if (historyIndex.value < history.value.length - 1) {
+        history.value.splice(historyIndex.value + 1);
+      }
+
+      history.value.push(result.path);
+      historyIndex.value = history.value.length - 1;
+    }
+
+    nextTick(() => {
+      onNavigationComplete?.(currentDirEntry.value);
+    });
+  }
+
+  function scheduleDirectoryIconPrefetch(entries: DirEntry[]): void {
+    if (iconPrefetchTimer) {
+      clearTimeout(iconPrefetchTimer);
+    }
+
+    iconPrefetchTimer = setTimeout(() => {
+      iconPrefetchTimer = null;
+
+      if (!isDisposed) {
+        navigatorIconsStore.prefetchForDirectoryEntries(entries);
+      }
+    }, 0);
+  }
+
+  function omitTemporaryRenameEntries(result: DirContents): DirContents {
+    const entries = result.entries.filter(entry => !entry.name.startsWith('.sfm-rename-'));
+
+    if (entries.length === result.entries.length) {
+      return result;
+    }
+
+    let dirCount = 0;
+    let fileCount = 0;
+
+    for (const entry of entries) {
+      if (entry.is_dir) {
+        dirCount += 1;
+      }
+      else {
+        fileCount += 1;
+      }
+    }
+
+    return {
+      ...result,
+      entries,
+      total_count: entries.length,
+      dir_count: dirCount,
+      file_count: fileCount,
+    };
+  }
+
+  async function silentRefresh(): Promise<void> {
+    const requestGeneration = ++silentRefreshGeneration;
+    const startingReadGeneration = readGeneration;
+    const startingRenameEpoch = workspacesStore.pathRenameEpoch;
+    const refreshPath = currentPath.value;
+    const refreshTabId = tab()?.id;
+
+    if (!refreshPath) {
+      return;
+    }
+
+    isRefreshing.value = true;
+
+    try {
+      const readOptions = createReadDirOptions(refreshPath);
+      const virtualDirectory = buildVirtualDirectoryFromDrives(refreshPath, sharedDrives.value);
+      const result = virtualDirectory
+        ? virtualDirectory
+        : await loadDirectoryContents(refreshPath, readOptions);
+
+      const currentTab = tab();
+
+      if (
+        isDisposed
+        || requestGeneration !== silentRefreshGeneration
+        || startingReadGeneration !== readGeneration
+        || currentPath.value !== refreshPath
+        || currentTab?.id !== refreshTabId
+        || workspacesStore.pathRenameEpoch !== startingRenameEpoch
+        || (currentTab && normalizePath(currentTab.path) !== normalizePath(refreshPath))
+      ) {
+        return;
+      }
+
+      const visibleResult = omitTemporaryRenameEntries(result);
+      invalidateDirectoryLinkMetadata(visibleResult);
+      invalidateDirectoryItemCounts(visibleResult);
+      primeDirectoryMetadataCaches(visibleResult, readOptions);
+      dirContents.value = visibleResult;
+
+      if (currentTab) {
+        currentTab.dirEntries = visibleResult.entries;
+      }
+
+      scheduleDirectoryIconPrefetch(visibleResult.entries);
+    }
+    catch {
+      const currentTab = tab();
+
+      if (
+        isDisposed
+        || requestGeneration !== silentRefreshGeneration
+        || startingReadGeneration !== readGeneration
+        || currentPath.value !== refreshPath
+        || currentTab?.id !== refreshTabId
+        || workspacesStore.pathRenameEpoch !== startingRenameEpoch
+        || (currentTab && normalizePath(currentTab.path) !== normalizePath(refreshPath))
+      ) {
+        return;
+      }
+
+      await navigateToNearestExistingAncestor();
+    }
+    finally {
+      if (
+        !isDisposed
+        && requestGeneration === silentRefreshGeneration
+        && startingReadGeneration === readGeneration
+      ) {
+        isRefreshing.value = false;
+      }
+    }
+  }
+
+  async function navigateToNearestExistingAncestor(): Promise<void> {
+    let pathToTry = getParentOfPath(currentPath.value);
+
+    while (pathToTry) {
+      const pathIsAccessible = await directoryPathExists(pathToTry);
+
+      if (pathIsAccessible) {
+        await readDir(pathToTry);
+        return;
+      }
+
+      pathToTry = getParentOfPath(pathToTry);
+    }
+
+    await navigateToDefaultDirectory();
+  }
+
+  async function validateCurrentPath(): Promise<void> {
+    if (!currentPath.value) return;
+
+    const pathIsAccessible = await directoryPathExists(currentPath.value);
+
+    if (!pathIsAccessible) {
+      await navigateToNearestExistingAncestor();
+    }
+  }
+
+  const parentPath = computed(() => {
+    if (!currentPath.value) return null;
+    return getParentOfPath(currentPath.value);
+  });
+
+  const currentDirEntry = computed<DirEntry | null>(() => {
+    if (!dirContents.value) return null;
+    const name = getPathDisplayName(currentPath.value) || currentPath.value;
+    const times = dirContents.value.opened_directory_times;
+    return {
+      name,
+      path: currentPath.value,
+      is_dir: true,
+      is_file: false,
+      is_hidden: false,
+      is_symlink: false,
+      size: 0,
+      created_time: times.created_time,
+      modified_time: times.modified_time,
+      accessed_time: times.accessed_time,
+      item_count: dirContents.value.entries.length,
+      ext: null,
+      mime: null,
+    };
+  });
+
+  async function readDir(
+    path: string,
+    addToHistory = true,
+    forceLoading = false,
+    invalidateLinkMetadata = false,
+  ) {
+    const requestGeneration = ++readGeneration;
+    const normalizedPath = normalizePath(path);
+    const preserveSelection = preserveSelectionForPath !== null
+      && normalizePath(preserveSelectionForPath) === normalizedPath;
+    const isNewDirectory = normalizedPath !== currentPath.value && !preserveSelection;
+    const cachedContents = !forceLoading
+      ? getCachedDirContentsForPath(normalizedPath)
+      : null;
+
+    if (cachedContents) {
+      dirContents.value = cachedContents;
+      currentPath.value = cachedContents.path;
+      pathInput.value = cachedContents.path;
+      isLoading.value = false;
+      isRefreshing.value = true;
+    }
+    else {
+      isLoading.value = forceLoading || isNewDirectory || !dirContents.value;
+    }
+
+    error.value = null;
+
+    if (!preserveSelection) {
+      onSelectionClear?.();
+    }
+
+    const stopWatcherPromise = (watchedPath && watchedPath !== normalizedPath)
+      ? (() => {
+          logDirWatcherDiag('readDir stopping watcher before navigation', {
+            from: watchedPath,
+            to: normalizedPath,
+          });
+          return stopWatching();
+        })()
+      : Promise.resolve();
+
+    try {
+      logDirWatcherDiag('readDir loading directory', { path: normalizedPath });
+      const readOptions = createReadDirOptions(normalizedPath);
+      const [result] = await Promise.all([
+        loadDirectoryContents(path, readOptions),
+        stopWatcherPromise,
+      ]);
+
+      if (isDisposed || requestGeneration !== readGeneration) {
+        return;
+      }
+
+      applyDirectoryContents(result, readOptions, {
+        addToHistory,
+        invalidateLinkMetadata,
+        updateTabName: true,
+      });
+
+      isLoading.value = false;
+      isRefreshing.value = false;
+      scheduleDirectoryIconPrefetch(result.entries);
+
+      if (!isVirtualDirectoryPath(result.path)) {
+        logDirWatcherDiag('readDir starting watcher after load', {
+          path: result.path,
+          entryCount: result.entries.length,
+        });
+        startWatching(result.path);
+      }
+    }
+    catch (caughtError: unknown) {
+      if (isDisposed || requestGeneration !== readGeneration) {
+        return;
+      }
+
+      const errorMessage = caughtError instanceof Error ? caughtError.message : String(caughtError);
+      error.value = errorMessage;
+      console.error(caughtError);
+    }
+    finally {
+      if (!isDisposed && requestGeneration === readGeneration) {
+        isLoading.value = false;
+        isRefreshing.value = false;
+      }
+    }
+  }
+
+  function schedulePendingDirectoryRecordIfCurrent(path: string): void {
+    if (!error.value && normalizePath(currentPath.value) === normalizePath(path)) {
+      schedulePendingDirectoryRecord(path);
+    }
+  }
+
+  async function navigateToPath(path: string) {
+    cancelPendingDirectoryRecord();
+    await readDir(path);
+    schedulePendingDirectoryRecordIfCurrent(path);
+  }
+
+  async function navigateToEntry(entry: DirEntry) {
+    if (entry.is_dir) {
+      cancelPendingDirectoryRecord();
+      await readDir(entry.path);
+      schedulePendingDirectoryRecordIfCurrent(entry.path);
+    }
+  }
+
+  async function navigateToParent() {
+    if (!parentPath.value) {
+      return;
+    }
+
+    const targetPath = parentPath.value;
+    cancelPendingDirectoryRecord();
+    await readDir(targetPath);
+    schedulePendingDirectoryRecordIfCurrent(targetPath);
+  }
+
+  async function navigateToResolvedPath(targetPath: string) {
+    cancelPendingDirectoryRecord();
+    await readDir(targetPath);
+    schedulePendingDirectoryRecordIfCurrent(targetPath);
+  }
+
+  async function navigateToDefaultDirectory() {
+    const defaultPath = await resolveDefaultDirectory({
+      ...createDefaultDirectoryResolveInput(
+        userSettingsStore.userSettings.navigator?.defaultDirectory,
+        userPathsStore.userPaths.homeDir || normalizePath(await homeDir()),
+      ),
+      pathExists: candidatePath => invoke<boolean>('path_exists', { path: candidatePath }),
+    });
+    await navigateToResolvedPath(defaultPath);
+  }
+
+  async function navigateToHome() {
+    await navigateToResolvedPath(
+      userPathsStore.userPaths.homeDir || normalizePath(await homeDir()),
+    );
+  }
+
+  async function goBack() {
+    if (canGoBack.value) {
+      cancelPendingDirectoryRecord();
+      historyIndex.value--;
+      const targetPath = history.value[historyIndex.value];
+      await readDir(targetPath, false);
+      schedulePendingDirectoryRecordIfCurrent(targetPath);
+    }
+  }
+
+  async function goForward() {
+    if (canGoForward.value) {
+      cancelPendingDirectoryRecord();
+      historyIndex.value++;
+      const targetPath = history.value[historyIndex.value];
+      await readDir(targetPath, false);
+      schedulePendingDirectoryRecordIfCurrent(targetPath);
+    }
+  }
+
+  async function refresh() {
+    cancelPendingDirectoryRecord();
+
+    if (currentPath.value) {
+      await readDir(currentPath.value, false, true, true);
+    }
+  }
+
+  async function handlePathSubmit() {
+    if (pathInput.value && pathInput.value !== currentPath.value) {
+      cancelPendingDirectoryRecord();
+      const submittedPath = pathInput.value;
+      await readDir(submittedPath);
+      schedulePendingDirectoryRecordIfCurrent(submittedPath);
+    }
+  }
+
+  async function openFile(path: string) {
+    const navigableItemTarget = await resolveNavigableItemTarget(path, true);
+
+    if (!navigableItemTarget.opensAsFile) {
+      await navigateToPath(navigableItemTarget.targetPath);
+      return;
+    }
+
+    await openPathDefault(navigableItemTarget.targetPath);
+    userStatsStore.recordItemOpen(navigableItemTarget.targetPath, true);
+  }
+
+  async function init() {
+    const currentTab = tab();
+
+    if (currentTab?.path) {
+      const restoreHistory = historyIndex.value >= 0
+        && history.value[historyIndex.value] != null
+        && arePathsEquivalent(history.value[historyIndex.value]!, currentTab.path);
+      await readDir(currentTab.path, !restoreHistory);
+
+      if (error.value) {
+        await navigateToDefaultDirectory();
+      }
+      else {
+        schedulePendingDirectoryRecordIfCurrent(currentTab.path);
+      }
+    }
+    else {
+      await navigateToDefaultDirectory();
+    }
+  }
+
+  function applyRenamedPathToVisibleEntries(oldPath: string, newPath: string) {
+    if (!dirContents.value) {
+      return;
+    }
+
+    const updatedDirectoryPath = replacePathPrefix(dirContents.value.path, oldPath, newPath);
+
+    dirContents.value = {
+      ...dirContents.value,
+      path: updatedDirectoryPath ?? dirContents.value.path,
+      entries: dirContents.value.entries.map(entry => remapDirEntry(entry, oldPath, newPath)),
+    };
+  }
+
+  watch(() => workspacesStore.lastRenamedPath, async (renamed) => {
+    if (!renamed || !currentPath.value) return;
+
+    const pathBeforeRename = currentPath.value;
+    applyRenamedPathToVisibleEntries(renamed.oldPath, renamed.newPath);
+    history.value = history.value.map(historyPath => (
+      replacePathPrefix(historyPath, renamed.oldPath, renamed.newPath) ?? historyPath
+    ));
+
+    const updatedPath = replacePathPrefix(pathBeforeRename, renamed.oldPath, renamed.newPath);
+
+    if (!updatedPath || normalizePath(updatedPath) === normalizePath(pathBeforeRename)) {
+      return;
+    }
+
+    preserveSelectionForPath = updatedPath;
+
+    try {
+      await readDir(updatedPath, false);
+    }
+    finally {
+      preserveSelectionForPath = null;
+    }
+  });
+
+  watch(() => workspacesStore.lastMovedPaths, async (movedPaths) => {
+    if (!movedPaths || !currentPath.value) return;
+
+    const resolveMovedPath = createMovedPathResolver(movedPaths);
+    history.value = history.value.map(historyPath => resolveMovedPath(historyPath) ?? historyPath);
+
+    const updatedPath = resolveMovedPath(currentPath.value);
+
+    if (updatedPath) {
+      await readDir(updatedPath, false);
+    }
+  });
+
+  watch(() => workspacesStore.lastDeletedPaths, async (deletedPaths) => {
+    if (!deletedPaths || !currentPath.value) return;
+
+    const isAffected = deletedPaths.some(deletedPath =>
+      currentPath.value === deletedPath || currentPath.value.startsWith(deletedPath + '/'),
+    );
+
+    if (isAffected) {
+      await navigateToDefaultDirectory();
+    }
+  });
+
+  watch(() => workspacesStore.lastModifiedDirectoryPaths, async (modifiedPaths) => {
+    if (!modifiedPaths || !currentPath.value) return;
+
+    if (modifiedPaths.some(path => arePathsEquivalent(path, currentPath.value))) {
+      const renamed = workspacesStore.lastRenamedPath;
+      const renamedParent = renamed === null ? null : getParentOfPath(renamed.newPath);
+      const renameToken = renamed === null
+        ? null
+        : `${renamed.oldPath}\0${renamed.newPath}`;
+      // The refresh after a child rename would otherwise clear the selection that
+      // was just remapped onto the new name. Preserve it for that one refresh.
+      const preserveChildRename = renamed !== null
+        && renamedParent !== null
+        && renameToken !== consumedChildRenameToken
+        && arePathsEquivalent(renamedParent, currentPath.value);
+
+      if (preserveChildRename) {
+        consumedChildRenameToken = renameToken;
+        preserveSelectionForPath = currentPath.value;
+      }
+
+      try {
+        await readDir(currentPath.value, false, false, true);
+      }
+      finally {
+        if (preserveChildRename) {
+          preserveSelectionForPath = null;
+        }
+      }
+    }
+  });
+
+  watch(
+    () => createReadDirOptions(),
+    (readOptions, previousReadOptions) => {
+      if (!currentPath.value || !dirContents.value) {
+        return;
+      }
+
+      if (
+        shouldRefreshForReadDirOptions(readOptions)
+        && getReadDirOptionsSignature(readOptions) !== getReadDirOptionsSignature(previousReadOptions)
+      ) {
+        void silentRefresh();
+      }
+    },
+  );
+
+  return {
+    currentPath,
+    dirContents,
+    isLoading,
+    isRefreshing,
+    error,
+    history,
+    historyIndex,
+    pathInput,
+    canGoBack,
+    canGoForward,
+    parentPath,
+    currentDirEntry,
+    readDir,
+    silentRefresh,
+    navigateToPath,
+    navigateToEntry,
+    navigateToParent,
+    navigateToHome,
+    goBack,
+    goForward,
+    refresh,
+    handlePathSubmit,
+    openFile,
+    init,
+  };
+}

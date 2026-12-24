@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// License: GNU GPLv3 or later. See the license file in the project root for more information.
+// Copyright © 2021 - present Aleksey Hoffman. All rights reserved.
+
+import {
+  afterEach, beforeEach, describe, expect, it, vi,
+} from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
+import type { StartupStorageFileBootstrap } from '@/stores/storage/utils/startup-storage-bootstrap';
+import { useUserStatsStore } from '@/stores/storage/user-stats';
+import { DEFAULT_USER_STATS } from '@/types/user-stats';
+import type { FavoriteItem, ItemTag, TaggedItem } from '@/types/user-stats';
+import { reorderMatchingItems } from '@/utils/reorder-matching-items';
+import * as pathComparisonCache from '@/utils/path-comparison-volume-cache';
+
+const {
+  lazyStoreSaveMock,
+  lazyStoreSetMock,
+  storedValues,
+} = vi.hoisted(() => ({
+  lazyStoreSaveMock: vi.fn(),
+  lazyStoreSetMock: vi.fn(),
+  storedValues: new Map<string, unknown>(),
+}));
+
+vi.mock('@tauri-apps/plugin-store', () => ({
+  LazyStore: class {
+    async save(): Promise<void> {
+      await lazyStoreSaveMock();
+    }
+
+    async set(key: string, value: unknown): Promise<void> {
+      storedValues.set(key, value);
+      await lazyStoreSetMock(key, value);
+    }
+
+    async entries(): Promise<[string, unknown][]> {
+      return Array.from(storedValues.entries());
+    }
+  },
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(),
+}));
+
+vi.mock('@/stores/storage/user-paths', () => ({
+  useUserPathsStore: () => ({
+    customPaths: {
+      appUserDataStatsPath: '/tmp/user-data/user-stats.json',
+    },
+  }),
+}));
+
+vi.mock('@/localization', () => ({
+  i18n: {
+    global: {
+      t: (key: string) => key,
+    },
+  },
+}));
+
+function createFavorite(path: string): FavoriteItem {
+  return {
+    path,
+    addedAt: 1,
+  };
+}
+
+function createTag(id: string, name: string): ItemTag {
+  return {
+    id,
+    name,
+    color: '#000000',
+  };
+}
+
+function createTaggedItem(path: string, tagIds: string[]): TaggedItem {
+  return {
+    path,
+    tagIds,
+    addedAt: 1,
+    isFile: false,
+  };
+}
+
+function createStatsBootstrap(data: Record<string, unknown>): StartupStorageFileBootstrap {
+  return {
+    path: '/tmp/user-data/user-stats.json',
+    status: 'ready',
+    data,
+    schemaVersion: 1,
+    error: null,
+    recovery: null,
+  };
+}
+
+describe('user stats reorder setters', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    storedValues.clear();
+    lazyStoreSaveMock.mockReset();
+    lazyStoreSetMock.mockReset();
+  });
+
+  it('saves favorites in the UI order', async () => {
+    const favorites = [
+      createFavorite('/a'),
+      createFavorite('/b'),
+      createFavorite('/c'),
+    ];
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      favorites,
+    }));
+    lazyStoreSetMock.mockClear();
+    lazyStoreSaveMock.mockClear();
+
+    const nextFavorites = [favorites[2], favorites[0], favorites[1]];
+    await store.setFavorites(nextFavorites);
+
+    expect(store.favorites.map(item => item.path)).toEqual(['/c', '/a', '/b']);
+    expect(lazyStoreSetMock).toHaveBeenCalledWith('favorites', nextFavorites);
+    expect(lazyStoreSaveMock).toHaveBeenCalled();
+  });
+
+  it('does not save favorites when membership changes or order is unchanged', async () => {
+    const favorites = [createFavorite('/a'), createFavorite('/b')];
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      favorites,
+    }));
+    lazyStoreSetMock.mockClear();
+    lazyStoreSaveMock.mockClear();
+
+    await store.setFavorites([createFavorite('/a'), createFavorite('/other')]);
+    await store.setFavorites(favorites);
+
+    expect(store.favorites.map(item => item.path)).toEqual(['/a', '/b']);
+    expect(lazyStoreSetMock).not.toHaveBeenCalled();
+  });
+
+  it('saves tagged items in the merged UI order', async () => {
+    const tags = [
+      createTag('tag-work', 'Work'),
+      createTag('tag-personal', 'Personal'),
+    ];
+    const taggedItems = [
+      createTaggedItem('/work-1', ['tag-work']),
+      createTaggedItem('/personal-1', ['tag-personal']),
+      createTaggedItem('/work-2', ['tag-work']),
+    ];
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      tags,
+      taggedItems,
+    }));
+    lazyStoreSetMock.mockClear();
+    lazyStoreSaveMock.mockClear();
+
+    const nextTaggedItems = [taggedItems[2], taggedItems[1], taggedItems[0]];
+    await store.setTaggedItems(nextTaggedItems);
+
+    expect(store.taggedItems.map(item => item.path)).toEqual([
+      '/work-2',
+      '/personal-1',
+      '/work-1',
+    ]);
+    expect(lazyStoreSetMock).toHaveBeenCalledWith('taggedItems', nextTaggedItems);
+  });
+
+  it('persists a tag-group item reorder as a subset merge', async () => {
+    const tags = [
+      createTag('tag-work', 'Work'),
+      createTag('tag-personal', 'Personal'),
+    ];
+    const taggedItems = [
+      createTaggedItem('/work-1', ['tag-work']),
+      createTaggedItem('/personal-1', ['tag-personal']),
+      createTaggedItem('/work-2', ['tag-work']),
+    ];
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      tags,
+      taggedItems,
+    }));
+    lazyStoreSetMock.mockClear();
+    lazyStoreSaveMock.mockClear();
+
+    const workItems = [taggedItems[2], taggedItems[0]];
+    const nextTaggedItems = reorderMatchingItems(
+      store.taggedItems,
+      workItems,
+      item => item.path,
+    );
+    await store.setTaggedItems(nextTaggedItems);
+
+    expect(store.taggedItems.map(item => item.path)).toEqual([
+      '/work-2',
+      '/personal-1',
+      '/work-1',
+    ]);
+    expect(lazyStoreSetMock).toHaveBeenCalledWith('taggedItems', nextTaggedItems);
+  });
+
+  it('saves tags in the UI order', async () => {
+    const tags = [
+      createTag('tag-work', 'Work'),
+      createTag('tag-personal', 'Personal'),
+      createTag('tag-archive', 'Archive'),
+    ];
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      tags,
+    }));
+    lazyStoreSetMock.mockClear();
+    lazyStoreSaveMock.mockClear();
+
+    const nextTags = [tags[2], tags[0], tags[1]];
+    await store.setTags(nextTags);
+
+    expect(store.tags.map(tag => tag.id)).toEqual([
+      'tag-archive',
+      'tag-work',
+      'tag-personal',
+    ]);
+    expect(lazyStoreSetMock).toHaveBeenCalledWith('tags', nextTags);
+    expect(lazyStoreSaveMock).toHaveBeenCalled();
+  });
+
+  it('does not save tags when membership changes or order is unchanged', async () => {
+    const tags = [
+      createTag('tag-work', 'Work'),
+      createTag('tag-personal', 'Personal'),
+    ];
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      tags,
+    }));
+    lazyStoreSetMock.mockClear();
+    lazyStoreSaveMock.mockClear();
+
+    await store.setTags([createTag('tag-work', 'Work'), createTag('tag-other', 'Other')]);
+    await store.setTags(tags);
+
+    expect(store.tags.map(tag => tag.id)).toEqual(['tag-work', 'tag-personal']);
+    expect(lazyStoreSetMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('user stats tagged item removal', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    storedValues.clear();
+    lazyStoreSaveMock.mockReset();
+    lazyStoreSetMock.mockReset();
+  });
+
+  it('removes a tag from every item and drops emptied rows', async () => {
+    const tags = [
+      createTag('tag-work', 'Work'),
+      createTag('tag-personal', 'Personal'),
+    ];
+    const taggedItems = [
+      createTaggedItem('/work-1', ['tag-work']),
+      createTaggedItem('/both', ['tag-work', 'tag-personal']),
+      createTaggedItem('/personal-1', ['tag-personal']),
+    ];
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      tags,
+      taggedItems,
+    }));
+    lazyStoreSetMock.mockClear();
+
+    await store.removeTagFromAllItems('tag-work');
+
+    expect(store.taggedItems.map(item => ({
+      path: item.path,
+      tagIds: item.tagIds,
+    }))).toEqual([
+      {
+        path: '/both',
+        tagIds: ['tag-personal'],
+      },
+      {
+        path: '/personal-1',
+        tagIds: ['tag-personal'],
+      },
+    ]);
+    expect(lazyStoreSetMock).toHaveBeenCalledWith('taggedItems', store.taggedItems);
+  });
+
+  it('removes a tagged item by path', async () => {
+    const taggedItems = [
+      createTaggedItem('/work-1', ['tag-work']),
+      createTaggedItem('/personal-1', ['tag-personal']),
+    ];
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      taggedItems,
+    }));
+    lazyStoreSetMock.mockClear();
+
+    await store.removeTaggedItem('/work-1');
+
+    expect(store.taggedItems.map(item => item.path)).toEqual(['/personal-1']);
+    expect(lazyStoreSetMock).toHaveBeenCalledWith('taggedItems', store.taggedItems);
+  });
+});
+
+describe('user stats restored paths', () => {
+  it('brings back deleted items without touching the ones added since', async () => {
+    setActivePinia(createPinia());
+    storedValues.clear();
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      favorites: [createFavorite('/docs/a.txt'), createFavorite('/keep.txt')],
+      taggedItems: [createTaggedItem('/docs/sub/b.txt', ['tag'])],
+    }));
+
+    const storedItems = store.getItemsUnderPaths(['/docs']);
+    await store.handlePathsDeleted(['/docs']);
+    expect(store.favorites.map(item => item.path)).toEqual(['/keep.txt']);
+
+    await store.restoreItems(storedItems);
+    await store.restoreItems(storedItems);
+
+    expect(store.favorites.map(item => item.path)).toEqual(['/keep.txt', '/docs/a.txt']);
+    expect(store.taggedItems.map(item => item.path)).toEqual(['/docs/sub/b.txt']);
+  });
+});
+
+describe('user stats moved paths', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    storedValues.clear();
+  });
+
+  it('follows moved items and drops an entry the move replaced', async () => {
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      favorites: [createFavorite('/target/a.txt'), createFavorite('/source/a.txt')],
+      taggedItems: [createTaggedItem('/source/folder/child.txt', ['tag'])],
+    }));
+
+    await store.handlePathsMoved([
+      {
+        from: '/source/a.txt',
+        to: '/target/a.txt',
+      },
+      {
+        from: '/source/folder',
+        to: '/target/folder',
+      },
+    ]);
+
+    expect(store.favorites.map(item => item.path)).toEqual(['/target/a.txt']);
+    expect(store.taggedItems.map(item => item.path)).toEqual(['/target/folder/child.txt']);
+  });
+});
+
+describe('user stats path rename', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    storedValues.clear();
+    lazyStoreSaveMock.mockReset();
+    lazyStoreSetMock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('updates a tagged item and its children when only letter case changes', async () => {
+    vi.spyOn(pathComparisonCache, 'shouldFoldPathCaseForComparison').mockReturnValue(true);
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      taggedItems: [
+        createTaggedItem('C:/Notes/draft.txt', ['tag']),
+        createTaggedItem('C:/Notes/folder/child.txt', ['tag']),
+      ],
+    }));
+
+    await store.handlePathRenamed('C:/Notes/draft.txt', 'C:/Notes/Draft.txt');
+
+    expect(store.taggedItems.map(item => item.path)).toEqual([
+      'C:/Notes/Draft.txt',
+      'C:/Notes/folder/child.txt',
+    ]);
+
+    await store.handlePathRenamed('C:/Notes', 'C:/notes');
+
+    expect(store.taggedItems.map(item => item.path)).toEqual([
+      'C:/notes/Draft.txt',
+      'C:/notes/folder/child.txt',
+    ]);
+  });
+
+  it('does not retarget a different stored case when folding is off', async () => {
+    vi.spyOn(pathComparisonCache, 'shouldFoldPathCaseForComparison').mockReturnValue(false);
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      taggedItems: [createTaggedItem('/tmp/Draft.txt', ['tag'])],
+    }));
+
+    await store.handlePathRenamed('/tmp/draft.txt', '/tmp/Draft.txt');
+
+    expect(store.taggedItems.map(item => item.path)).toEqual(['/tmp/Draft.txt']);
+  });
+
+  it('updates an exactly matching path when folding is off', async () => {
+    vi.spyOn(pathComparisonCache, 'shouldFoldPathCaseForComparison').mockReturnValue(false);
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      taggedItems: [createTaggedItem('/tmp/draft.txt', ['tag'])],
+    }));
+
+    await store.handlePathRenamed('/tmp/draft.txt', '/tmp/Draft.txt');
+
+    expect(store.taggedItems.map(item => item.path)).toEqual(['/tmp/Draft.txt']);
+  });
+
+  it('updates favorites, history, and frequent items when only letter case changes', async () => {
+    vi.spyOn(pathComparisonCache, 'shouldFoldPathCaseForComparison').mockReturnValue(true);
+    const store = useUserStatsStore();
+    await store.init(createStatsBootstrap({
+      ...DEFAULT_USER_STATS,
+      favorites: [createFavorite('C:/Notes/draft.txt')],
+      history: [{
+        path: 'C:/Notes/folder/child.txt',
+        openedAt: 1,
+        isFile: true,
+      }],
+      frequentItems: [{
+        path: 'C:/Notes',
+        openCount: 2,
+        lastOpenedAt: 3,
+        isFile: false,
+      }],
+    }));
+
+    await store.handlePathRenamed('C:/Notes', 'C:/notes');
+
+    expect(store.favorites.map(item => item.path)).toEqual(['C:/notes/draft.txt']);
+    expect(store.history.map(item => item.path)).toEqual(['C:/notes/folder/child.txt']);
+    expect(store.frequentItems.map(item => item.path)).toEqual(['C:/notes']);
+  });
+});

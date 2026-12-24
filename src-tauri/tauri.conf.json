@@ -1,0 +1,95 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "Sigma File Manager Personal V1",
+  "version": "../package.json",
+  "identifier": "com.sigma-file-manager.personal-v1",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Sigma File Manager Personal V1",
+        "width": 1280,
+        "height": 720,
+        "minWidth": 500,
+        "minHeight": 300,
+        "resizable": true,
+        "fullscreen": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": true,
+        "visible": false,
+        "backgroundColor": "#242227"
+      },
+      {
+        "label": "quick-view",
+        "create": false,
+        "title": "Sigma File Manager Personal V1 | Quick View",
+        "width": 1280,
+        "height": 720,
+        "minWidth": 300,
+        "minHeight": 200,
+        "resizable": true,
+        "fullscreen": false,
+        "decorations": true,
+        "shadow": true,
+        "visible": false,
+        "url": "/quick-view"
+      },
+      {
+        "label": "print-view",
+        "create": false,
+        "title": "Sigma File Manager Personal V1 | Print",
+        "width": 1280,
+        "height": 720,
+        "minWidth": 300,
+        "minHeight": 200,
+        "resizable": true,
+        "fullscreen": false,
+        "decorations": true,
+        "shadow": true,
+        "visible": false,
+        "url": "/print-view"
+      }
+    ],
+    "security": {
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "**",
+          "$APPDATA/**"
+        ]
+      }
+    },
+    "appDirectoriesOverride": "./sigma-personal-v1-data"
+  },
+  "bundle": {
+    "active": false,
+    "targets": [
+      "nsis",
+      "appimage",
+      "deb",
+      "app",
+      "dmg"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico"
+      }
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}

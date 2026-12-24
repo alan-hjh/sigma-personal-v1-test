@@ -1,0 +1,9 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "app": {
+    "appDirectoriesOverride": "./sigma-personal-v1-data"
+  },
+  "bundle": {
+    "active": false
+  }
+}
