@@ -1,0 +1,208 @@
+# INACTIVE DRAFT. Activate only in an owner-approved PRIVATE repository, after
+# reviewing current billing budget and pinning official actions to reviewed SHAs.
+name: Personal V1 Windows verification (candidate only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_private_runner:
+        description: Explicitly approved one private Windows runner job (may consume paid minutes)
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sigma-personal-windows-verification
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: ${{ inputs.confirm_private_runner == true }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      VITEST_MAX_WORKERS: "4"
+      SFM_E2E_ARTIFACTS_DIR: ${{ github.workspace }}\e2e-webdriver\artifacts
+    steps:
+      - name: Checkout exact approved branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Setup fixed Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+      - name: Verify runner and fixed Rust toolchain
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Only a fresh GitHub hosted runner may execute this workflow.' }
+          New-Item -ItemType Directory -Path ci-evidence | Out-Null
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Rust install failed' }
+          rustup override set 1.100.1-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust override failed' }
+          git rev-parse HEAD | Set-Content ci-evidence\commit.txt
+          node --version | Set-Content ci-evidence\toolchain.txt
+          npm --version | Add-Content ci-evidence\toolchain.txt
+          rustc --version | Add-Content ci-evidence\toolchain.txt
+          cargo --version | Add-Content ci-evidence\toolchain.txt
+          Get-ComputerInfo | Select-Object WindowsProductName, WindowsVersion, OsArchitecture | Out-File ci-evidence\windows.txt
+      - name: Install locked npm dependencies
+        shell: pwsh
+        run: |
+          npm.cmd ci --no-audit --no-fund 2>&1 | Tee-Object ci-evidence\npm-install.log
+          if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
+      - name: Frontend integration checks
+        shell: pwsh
+        run: |
+          npm.cmd run check 2>&1 | Tee-Object ci-evidence\frontend-check.log
+          if ($LASTEXITCODE -ne 0) { throw 'frontend check failed' }
+      - name: Native Rust tests using actual Windows target
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib 2>&1 | Tee-Object ci-evidence\rust-tests.log
+          if ($LASTEXITCODE -ne 0) { throw 'native Rust tests failed' }
+      - name: Prepare official native WebDriver
+        id: driver
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          npm.cmd ci --prefix e2e-webdriver --no-audit --no-fund 2>&1 | Tee-Object ci-evidence\webdriver-install.log
+          if ($LASTEXITCODE -ne 0) { throw 'WebDriver dependencies failed' }
+          cargo install tauri-driver --locked --version 2.1.0 2>&1 | Tee-Object -Append ci-evidence\webdriver-install.log
+          if ($LASTEXITCODE -ne 0) { throw 'tauri-driver failed' }
+          npm.cmd run test:e2e:webdriver:install-edge-driver 2>&1 | Tee-Object -Append ci-evidence\webdriver-install.log
+          if ($LASTEXITCODE -ne 0) { throw 'matching EdgeDriver failed' }
+      - name: Native debug application build
+        id: debug_build
+        if: steps.driver.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          npm.cmd run tauri -- build --debug --no-bundle 2>&1 | Tee-Object ci-evidence\debug-build.log
+          if ($LASTEXITCODE -ne 0) { throw 'debug app build failed' }
+      - name: Native E2E, isolated data only
+        id: native_e2e
+        if: steps.debug_build.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          # Use the upstream isolated WebDriver entry point. No HKLM policy edits,
+          # no WebView sandbox changes, and no system integration changes.
+          npm.cmd run test:e2e:webdriver:skip-build 2>&1 | Tee-Object ci-evidence\webdriver-e2e.log
+          if ($LASTEXITCODE -ne 0) { throw 'native E2E failed (do not waive environment errors)' }
+      - name: Verify official app data directory was not created
+        if: steps.native_e2e.outcome == 'success'
+        shell: pwsh
+        run: |
+          $original = @(
+            (Join-Path $env:APPDATA 'com.sigma-file-manager.app'),
+            (Join-Path $env:LOCALAPPDATA 'com.sigma-file-manager.app')
+          )
+          foreach ($p in $original) {
+            if (Test-Path -LiteralPath $p) { throw "Unexpected official app data path: $p" }
+          }
+          'No original app data roots observed on fresh runner.' | Set-Content ci-evidence\isolation.txt
+      - name: Free debug build space
+        shell: pwsh
+        run: |
+          cargo clean --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'cargo clean failed' }
+      - name: Build independent x64 portable candidate
+        id: portable
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          npm.cmd run tauri:build:portable -- --target x86_64-pc-windows-msvc --no-bundle 2>&1 | Tee-Object ci-evidence\portable-build.log
+          if ($LASTEXITCODE -ne 0) { throw 'portable build failed' }
+          $exe = 'src-tauri\target\x86_64-pc-windows-msvc\release\sigma-file-manager.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Expected candidate executable not produced' }
+          New-Item -ItemType Directory -Path ci-out | Out-Null
+          New-Item -ItemType Directory -Path ci-out\SigmaPersonalV1-Candidate | Out-Null
+          Copy-Item -LiteralPath $exe -Destination ci-out\SigmaPersonalV1-Candidate\SigmaPersonalV1.exe
+          Copy-Item -LiteralPath LICENSE.md,PRIVACY_POLICY.md,README.personal.zh-CN.md -Destination ci-out\SigmaPersonalV1-Candidate
+          Compress-Archive -Path ci-out\SigmaPersonalV1-Candidate -DestinationPath ci-out\SigmaPersonalV1-Candidate.zip
+          Get-FileHash -Algorithm SHA256 ci-out\SigmaPersonalV1-Candidate\SigmaPersonalV1.exe,ci-out\SigmaPersonalV1-Candidate.zip | Format-List | Out-File ci-evidence\portable-sha256.txt
+          Get-Item ci-out\SigmaPersonalV1-Candidate\SigmaPersonalV1.exe,ci-out\SigmaPersonalV1-Candidate.zip | Select-Object Name,Length | Out-File ci-evidence\portable-size.txt
+      - name: Launch the actual portable EXE in a fresh runner-only directory
+        id: release_smoke
+        if: steps.portable.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          Copy-Item -Recurse -LiteralPath ci-out\SigmaPersonalV1-Candidate -Destination ci-smoke
+          $dir = (Resolve-Path ci-smoke).Path
+          $exe = Join-Path $dir 'SigmaPersonalV1.exe'
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          $app = Start-Process -FilePath $exe -WorkingDirectory $dir -PassThru
+          try {
+            do {
+              Start-Sleep -Milliseconds 100
+              $app.Refresh()
+              if ($app.HasExited) { throw "Portable process exited early: $($app.ExitCode)" }
+            } while ($app.MainWindowHandle -eq 0 -and $clock.ElapsedMilliseconds -lt 30000)
+            if ($app.MainWindowHandle -eq 0) { throw 'No actual native main window within 30 seconds' }
+            "window_handle_visible_ms=$($clock.ElapsedMilliseconds) (not keyboard readiness or p95)" | Set-Content ci-evidence\release-smoke.txt
+            if (-not (Test-Path -LiteralPath (Join-Path $dir 'sigma-personal-v1-data') -PathType Container)) {
+              throw 'Expected independent sidecar folder not observed'
+            }
+            if (-not $app.CloseMainWindow()) { throw 'Close request was not accepted by the native window' }
+            if (-not $app.WaitForExit(15000)) { throw 'Idle close did not exit the portable process' }
+            'Observed actual window, sidecar, and idle close/exit.' | Add-Content ci-evidence\release-smoke.txt
+          } finally {
+            $app.Refresh()
+            if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+          }
+      - name: Upload private candidate only
+        if: steps.portable.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: SigmaPersonalV1-x64-candidate-not-release
+          path: ci-out/SigmaPersonalV1-Candidate.zip
+          if-no-files-found: error
+          retention-days: 3
+      - name: Capture actual statuses (including skipped or failed UI)
+        if: always()
+        shell: pwsh
+        env:
+          DRIVER_OUTCOME: ${{ steps.driver.outcome }}
+          DEBUG_OUTCOME: ${{ steps.debug_build.outcome }}
+          E2E_OUTCOME: ${{ steps.native_e2e.outcome }}
+          PORTABLE_OUTCOME: ${{ steps.portable.outcome }}
+          RELEASE_SMOKE_OUTCOME: ${{ steps.release_smoke.outcome }}
+        run: |
+          New-Item -ItemType Directory -Path ci-evidence -Force | Out-Null
+          "driver=$env:DRIVER_OUTCOME; debug=$env:DEBUG_OUTCOME; e2e=$env:E2E_OUTCOME; portable=$env:PORTABLE_OUTCOME; release_smoke=$env:RELEASE_SMOKE_OUTCOME" | Set-Content ci-evidence\outcomes.txt
+          'Candidate only. This does not measure cold/warm p95 or prove physical drag across volumes, real mapped shares, or precise Recycle Bin restore.' | Add-Content ci-evidence\outcomes.txt
+      - name: Upload logs and failure screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: SigmaPersonalV1-Windows-evidence
+          path: |
+            ci-evidence/
+            e2e-webdriver/artifacts/
+          if-no-files-found: warn
+          retention-days: 3
+      - name: Fail honestly if native closed-loop gate was not reached
+        if: always()
+        shell: pwsh
+        env:
+          E2E_OUTCOME: ${{ steps.native_e2e.outcome }}
+          PORTABLE_OUTCOME: ${{ steps.portable.outcome }}
+          RELEASE_SMOKE_OUTCOME: ${{ steps.release_smoke.outcome }}
+        run: |
+          if ($env:E2E_OUTCOME -ne 'success' -or $env:PORTABLE_OUTCOME -ne 'success' -or $env:RELEASE_SMOKE_OUTCOME -ne 'success') {
+            throw 'Native E2E, portable build, and actual EXE launch/idle close must pass; review uploaded evidence. No release approved.'
+          }
