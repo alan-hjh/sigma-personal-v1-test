@@ -97,8 +97,10 @@ jobs:
         timeout-minutes: 15
         shell: pwsh
         run: |
-          # Use the upstream isolated WebDriver entry point. No HKLM policy edits,
-          # no WebView sandbox changes, and no system integration changes.
+          # Requires an actual non-elevated interactive test session. The entry
+          # point verifies this. Where the hosted image is elevated, report the
+          # environment blocker and use an approved standard-user runner;
+          # never edit HKLM policy, disable safeguards or downgrade WebView2.
           npm.cmd run test:e2e:webdriver:skip-build 2>&1 | Tee-Object ci-evidence\webdriver-e2e.log
           if ($LASTEXITCODE -ne 0) { throw 'native E2E failed (do not waive environment errors)' }
       - name: Verify official app data directory was not created
@@ -107,7 +109,9 @@ jobs:
         run: |
           $original = @(
             (Join-Path $env:APPDATA 'com.sigma-file-manager.app'),
-            (Join-Path $env:LOCALAPPDATA 'com.sigma-file-manager.app')
+            (Join-Path $env:LOCALAPPDATA 'com.sigma-file-manager.app'),
+            (Join-Path $env:APPDATA 'com.sigma-file-manager.personal-v1'),
+            (Join-Path $env:LOCALAPPDATA 'com.sigma-file-manager.personal-v1')
           )
           foreach ($p in $original) {
             if (Test-Path -LiteralPath $p) { throw "Unexpected official app data path: $p" }
@@ -141,29 +145,11 @@ jobs:
         timeout-minutes: 3
         shell: pwsh
         run: |
-          Copy-Item -Recurse -LiteralPath ci-out\SigmaPersonalV1-Candidate -Destination ci-smoke
-          $dir = (Resolve-Path ci-smoke).Path
-          $exe = Join-Path $dir 'SigmaPersonalV1.exe'
-          $clock = [Diagnostics.Stopwatch]::StartNew()
-          $app = Start-Process -FilePath $exe -WorkingDirectory $dir -PassThru
-          try {
-            do {
-              Start-Sleep -Milliseconds 100
-              $app.Refresh()
-              if ($app.HasExited) { throw "Portable process exited early: $($app.ExitCode)" }
-            } while ($app.MainWindowHandle -eq 0 -and $clock.ElapsedMilliseconds -lt 30000)
-            if ($app.MainWindowHandle -eq 0) { throw 'No actual native main window within 30 seconds' }
-            "window_handle_visible_ms=$($clock.ElapsedMilliseconds) (not keyboard readiness or p95)" | Set-Content ci-evidence\release-smoke.txt
-            if (-not (Test-Path -LiteralPath (Join-Path $dir 'sigma-personal-v1-data') -PathType Container)) {
-              throw 'Expected independent sidecar folder not observed'
-            }
-            if (-not $app.CloseMainWindow()) { throw 'Close request was not accepted by the native window' }
-            if (-not $app.WaitForExit(15000)) { throw 'Idle close did not exit the portable process' }
-            'Observed actual window, sidecar, and idle close/exit.' | Add-Content ci-evidence\release-smoke.txt
-          } finally {
-            $app.Refresh()
-            if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
-          }
+          # The script requires real native UI, verifies the HWND owner/size,
+          # and validates both WM_CLOSE and the actual accessible titlebar X.
+          # Run the native UI Automation probe in Windows PowerShell.
+          powershell.exe -NoProfile -NonInteractive -Mta -File scripts\test-personal-portable-close.ps1 -PortableExe ci-out\SigmaPersonalV1-Candidate\SigmaPersonalV1.exe -EvidenceDirectory ci-evidence\portable-close
+          if ($LASTEXITCODE -ne 0) { throw 'native portable close smoke failed' }
       - name: Upload private candidate only
         if: steps.portable.outcome == 'success'
         uses: actions/upload-artifact@v7

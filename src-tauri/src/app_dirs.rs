@@ -20,6 +20,8 @@ use std::sync::OnceLock;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+#[cfg(all(debug_assertions, not(feature = "cef")))]
+use tauri::utils::config::AppDirectoryOverrides;
 #[cfg(not(feature = "cef"))]
 use tauri::utils::config::AppDirectoriesOverride;
 use tauri::{Manager, Runtime};
@@ -58,8 +60,8 @@ pub const E2E_DATA_DIR_ENV: &str = "SFM_E2E_DATA_DIR";
 const E2E_PRINT_DATA_DIRS_FLAG: &str = "--sfm-e2e-print-data-dirs";
 #[cfg(debug_assertions)]
 const E2E_MARKER_FILE_NAME: &str = "sfm-e2e-isolated-data-dir.json";
-#[cfg(debug_assertions)]
-const E2E_WEBVIEW_SUBDIR_NAME: &str = "webview";
+#[cfg(all(debug_assertions, windows))]
+const E2E_WEBVIEW_PROFILE_FILE: &str = "sfm-e2e-webview-profile.json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppDir {
@@ -131,6 +133,17 @@ fn isolated_dir(root: &Path, dir: AppDir) -> PathBuf {
     root.join(dir.isolated_subdir_name())
 }
 
+#[cfg(all(debug_assertions, not(feature = "cef")))]
+fn isolated_app_directories(root: &Path) -> AppDirectoriesOverride {
+    AppDirectoriesOverride::Directories(AppDirectoryOverrides {
+        config: Some(isolated_dir(root, AppDir::Config)),
+        data: Some(isolated_dir(root, AppDir::Data)),
+        local_data: Some(isolated_dir(root, AppDir::LocalData)),
+        cache: Some(isolated_dir(root, AppDir::Cache)),
+        log: Some(isolated_dir(root, AppDir::Log)),
+    })
+}
+
 pub fn portable_mode() -> Option<&'static PortableMode> {
     PORTABLE_MODE.get()
 }
@@ -142,11 +155,17 @@ pub fn is_portable() -> bool {
 pub fn apply_portable_mode<R: Runtime>(context: &mut tauri::Context<R>) {
     let config = context.config_mut();
 
-    if is_isolated() {
+    // Tauri and its plugins must use the same isolated directories as our
+    // own commands. In particular, the native WebView data directory must be
+    // isolated even when WebView2 ignores its env overrides (e.g. elevated hosts).
+    #[cfg(debug_assertions)]
+    if let Some(root) = isolated_root() {
         #[cfg(not(feature = "cef"))]
         {
-            config.app.app_directories_override = None;
+            config.app.app_directories_override = Some(isolated_app_directories(&root));
         }
+        #[cfg(feature = "cef")]
+        let _ = root;
         return;
     }
 
@@ -430,8 +449,9 @@ pub fn cef_cache_dir_override() -> Option<PathBuf> {
 /// Must run at the very start of `run()`, before any thread or WebView exists.
 ///
 /// When the override is set, it creates the isolated folders, points WebView2
-/// at the isolated WebView data folder unless a WebDriver already chose one,
-/// and writes a marker file the e2e suite checks.
+/// at the same isolated folder as Tauri's app-local data configuration, and
+/// writes a planned-path marker. Windows records the real WebView2 profile
+/// independently after creation.
 pub fn prepare_isolated_environment() {
     #[cfg(debug_assertions)]
     {
@@ -454,11 +474,12 @@ pub fn prepare_isolated_environment() {
             std::process::exit(1);
         };
 
-        let webview_data_dir = root.join(E2E_WEBVIEW_SUBDIR_NAME);
+        // Tauri defaults the WebView profiles to app_local_data_dir. Keep the
+        // driver capability, native configuration and environment in agreement.
+        let webview_data_dir = isolated_dir(&root, AppDir::LocalData);
         let dirs_to_create = AppDir::ALL
             .iter()
-            .map(|dir| isolated_dir(&root, *dir))
-            .chain(std::iter::once(webview_data_dir.clone()));
+            .map(|dir| isolated_dir(&root, *dir));
         for dir in dirs_to_create {
             if let Err(error) = std::fs::create_dir_all(dir) {
                 eprintln!("Failed to create isolated e2e folder: {error}");
@@ -466,14 +487,24 @@ pub fn prepare_isolated_environment() {
             }
         }
 
-        if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+        #[cfg(windows)]
+        {
+            if let Some(supplied) = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER") {
+                // Do not launch if an inherited override points outside the
+                // isolated profile. Canonical paths also handle 8.3 aliases.
+                let expected = std::fs::canonicalize(&webview_data_dir);
+                let actual = std::fs::canonicalize(PathBuf::from(supplied));
+                if !matches!((expected, actual), (Ok(expected), Ok(actual)) if expected == actual) {
+                    eprintln!("WebView2 user-data override does not match the isolated test profile");
+                    std::process::exit(1);
+                }
+            }
             std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_data_dir);
         }
 
         let summary = serde_json::json!({
             "isolatedRoot": root,
-            "webviewDataDir": std::env::var_os("WEBVIEW2_USER_DATA_FOLDER")
-                .map(PathBuf::from),
+            "webviewDataDir": webview_data_dir,
             "pid": std::process::id(),
         });
 
@@ -482,8 +513,75 @@ pub fn prepare_isolated_environment() {
             std::process::exit(0);
         }
 
-        let _ = std::fs::write(root.join(E2E_MARKER_FILE_NAME), summary.to_string());
+        if let Err(error) = std::fs::write(root.join(E2E_MARKER_FILE_NAME), summary.to_string()) {
+            eprintln!("Failed to write isolated test startup marker: {error}");
+            std::process::exit(1);
+        }
     }
+}
+
+#[cfg(all(debug_assertions, windows))]
+fn actual_webview_profile(
+    environment: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
+    expected_dir: &Path,
+) -> Result<(PathBuf, String), String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment7;
+    use webview_com_bindings_core::{Interface, PWSTR};
+
+    let env = environment
+        .cast::<ICoreWebView2Environment7>()
+        .map_err(|err| err.to_string())?;
+    let mut folder = PWSTR::null();
+    unsafe { env.UserDataFolder(&mut folder) }.map_err(|err| err.to_string())?;
+    if folder.is_null() {
+        return Err("WebView2 returned a null user data folder".to_string());
+    }
+    let actual = PathBuf::from(webview2_com::take_pwstr(folder));
+    let actual = std::fs::canonicalize(&actual).map_err(|err| err.to_string())?;
+    let expected = std::fs::canonicalize(expected_dir).map_err(|err| err.to_string())?;
+    if actual != expected {
+        return Err(format!("WebView2 used unexpected profile: {}", actual.display()));
+    }
+    let mut version = PWSTR::null();
+    unsafe { environment.BrowserVersionString(&mut version) }.map_err(|err| err.to_string())?;
+    if version.is_null() {
+        return Err("WebView2 returned a null runtime version".to_string());
+    }
+    Ok((actual, webview2_com::take_pwstr(version)))
+}
+
+/// Unlike an environment-variable marker, this checks the UDF selected by the
+/// actual WebView2 environment. Compiled out of every release executable.
+#[cfg(all(debug_assertions, windows))]
+pub fn record_isolated_webview_profile(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let Some(root) = isolated_root() else {
+        return Ok(());
+    };
+    window.with_webview(move |platform_webview| {
+        let result = actual_webview_profile(
+            platform_webview.environment(),
+            &isolated_dir(&root, AppDir::LocalData),
+        );
+        let report = match result {
+            Ok((folder, version)) => serde_json::json!({
+                "pid": std::process::id(),
+                "webviewDataDir": folder,
+                "webviewVersion": version,
+            }),
+            Err(error) => serde_json::json!({
+                "pid": std::process::id(),
+                "error": error,
+            }),
+        };
+        if let Err(error) = std::fs::write(root.join(E2E_WEBVIEW_PROFILE_FILE), report.to_string()) {
+            eprintln!("Failed to record actual WebView2 profile: {error}");
+            std::process::exit(1);
+        }
+        if let Some(error) = report.get("error") {
+            eprintln!("Refusing to test an unverified WebView2 profile: {error}");
+            std::process::exit(1);
+        }
+    })
 }
 
 pub fn get_app_dirs_for<R: Runtime, M: Manager<R>>(manager: &M) -> Result<AppDirs, String> {
@@ -531,11 +629,6 @@ mod tests {
 
     #[test]
     fn every_app_dir_gets_its_own_folder_under_the_root() {
-        // The WebView data folder is created next to these and must not clash.
-        assert!(AppDir::ALL
-            .iter()
-            .all(|dir| dir.isolated_subdir_name() != E2E_WEBVIEW_SUBDIR_NAME));
-
         let root = std::env::temp_dir().join("sfm-e2e-test");
         let mut dirs: Vec<PathBuf> = AppDir::ALL
             .iter()
@@ -546,6 +639,20 @@ mod tests {
         dirs.sort();
         dirs.dedup();
         assert_eq!(dirs.len(), AppDir::ALL.len());
+    }
+
+    #[cfg(not(feature = "cef"))]
+    #[test]
+    fn native_app_dirs_and_webview_profile_use_the_same_test_root() {
+        let root = std::env::temp_dir().join("sfm-e2e-test");
+        let AppDirectoriesOverride::Directories(dirs) = isolated_app_directories(&root) else {
+            panic!("test directories must be explicit");
+        };
+        assert_eq!(dirs.config, Some(isolated_dir(&root, AppDir::Config)));
+        assert_eq!(dirs.data, Some(isolated_dir(&root, AppDir::Data)));
+        assert_eq!(dirs.local_data, Some(isolated_dir(&root, AppDir::LocalData)));
+        assert_eq!(dirs.cache, Some(isolated_dir(&root, AppDir::Cache)));
+        assert_eq!(dirs.log, Some(isolated_dir(&root, AppDir::Log)));
     }
 }
 

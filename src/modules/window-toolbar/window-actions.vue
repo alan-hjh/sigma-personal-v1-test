@@ -28,7 +28,10 @@ function maximizeWindow() {
 }
 
 function closeWindow() {
-  appWindow.hide();
+  // Use the native CloseRequested policy: idle exits, active file jobs are preserved.
+  appWindow.close().catch((error: unknown) => {
+    console.error('Failed to close window:', error);
+  });
 }
 </script>
 
@@ -68,15 +71,17 @@ function closeWindow() {
     </Tooltip>
     <Tooltip>
       <TooltipTrigger as-child>
-        <div
+        <button
+          type="button"
           class="window-toolbar-button window-toolbar-button--red"
+          :aria-label="t('window.closeWindow')"
           @click="closeWindow"
         >
           <XIcon
             class="window-toolbar-button-icon"
             :size="18"
           />
-        </div>
+        </button>
       </TooltipTrigger>
       <TooltipContent>
         {{ t('window.closeWindow') }}

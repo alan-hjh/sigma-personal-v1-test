@@ -673,6 +673,8 @@ fn setup_handler(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>>
     let should_hide_main_window_on_startup = launched_from_autostart(&raw_args);
 
     if let Some(main_window) = app.get_webview_window("main") {
+        #[cfg(all(debug_assertions, windows))]
+        app_dirs::record_isolated_webview_profile(&main_window)?;
         main_window_state::restore_main_window_state(&main_window);
 
         if !should_hide_main_window_on_startup {
